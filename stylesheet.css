@@ -11,6 +11,12 @@
 .popuphistorymenusection {
     max-height: 500px;
 }
+
+.clipboard-paste-history .popuphistorymenusection {
+    min-width: 260px;
+    max-width: 420px;
+    max-height: 320px;
+}
 /*
 .placeholderpanel {
     spacing: 4px;

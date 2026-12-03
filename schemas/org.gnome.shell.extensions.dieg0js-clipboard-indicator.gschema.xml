@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist gettext-domain="clipboard-indicator@Dieg0Js.github.io">
+  <schema id="org.gnome.shell.extensions.dieg0js-clipboard-indicator" path="/org/gnome/shell/extensions/dieg0js-clipboard-indicator/">
+    <key name="open-paste-history" type="as">
+      <default>['&lt;Super&gt;v']</default>
+      <summary>Open clipboard history</summary>
+      <description>The keyboard shortcut that opens paste history in the focused window. An empty list disables the shortcut.</description>
+    </key>
+  </schema>
+</schemalist>

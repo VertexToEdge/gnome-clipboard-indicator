@@ -14,8 +14,10 @@ import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Meta from 'gi://Meta';
 import Pango from 'gi://Pango';
+import Shell from 'gi://Shell';
 import St from 'gi://St';
 
+import * as BoxPointer from 'resource:///org/gnome/shell/ui/boxpointer.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
@@ -30,6 +32,10 @@ const clipboardType = St.ClipboardType.CLIPBOARD;
 const selectionType = Meta.SelectionType.SELECTION_CLIPBOARD;
 const imageMimeTypes = ["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp", "image/tiff"];
 const imageIdPattern = /^[0-9a-f]{64}$/;
+const shortcutKey = "open-paste-history";
+const pasteModifiers = Clutter.ModifierType.SHIFT_MASK | Clutter.ModifierType.CONTROL_MASK |
+    Clutter.ModifierType.MOD1_MASK | Clutter.ModifierType.MOD4_MASK |
+    Clutter.ModifierType.SUPER_MASK | Clutter.ModifierType.HYPER_MASK | Clutter.ModifierType.META_MASK;
 
 const sensitiveMimeTypes = ["x-kde-passwordManagerHint"];
 
@@ -264,11 +270,191 @@ const HistoryMenuSection = class extends PopupMenu.PopupMenuSection {
         this.section.destroy();
         super.destroy();
     }
+
+    get adjustment() {
+        return this.scrollView.get_vadjustment?.() ?? this.scrollView.vscroll.adjustment;
+    }
 };
+
+function createHistoryRow(entry) {
+    const row = new PopupMenu.PopupMenuItem(entry.text ?? _("Image"));
+    if (entry.mimeType) {
+        const thumbnail = new St.Icon({
+            gicon: entry.file ? Gio.FileIcon.new(entry.file) : Gio.BytesIcon.new(entry.bytes),
+            icon_size: thumbnailSize,
+            x_align: Clutter.ActorAlign.START,
+        });
+        row.accessible_name = _("Image");
+        row.insert_child_below(thumbnail, row.label);
+        row.label.hide();
+    } else {
+        row.label.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+    }
+    return row;
+}
+
+class PasteHistory {
+    constructor(restoreEntry) {
+        this._restoreEntry = restoreEntry;
+        this._anchor = new Clutter.Actor({opacity: 0});
+        Main.uiGroup.add_child(this._anchor);
+
+        this._menu = new PopupMenu.PopupMenu(this._anchor, 0.1, St.Side.TOP);
+        this._menu.actor.add_style_class_name("clipboard-paste-history");
+        Main.uiGroup.add_child(this._menu.actor);
+        this._menu.actor.hide();
+
+        this._menuManager = new PopupMenu.PopupMenuManager(this._anchor);
+        this._menuManager.addMenu(this._menu);
+        this._historySection = new HistoryMenuSection();
+        this._menu.addMenuItem(this._historySection);
+        this._menu.actor.connect("captured-event", (_, event) => this._onKeyEvent(event));
+
+        Main.inputMethod.connectObject("cursor-location-changed", (_, rect) => {
+            this._caret = {
+                x: rect.get_x(), y: rect.get_y(),
+                width: Math.max(rect.get_width(), 1), height: Math.max(rect.get_height(), 1),
+            };
+        }, this._anchor);
+        global.display.connectObject("notify::focus-window", () => {
+            this._caret = null;
+        }, this._anchor);
+    }
+
+    open(entries) {
+        if (this._menu.isOpen)
+            return;
+        this._cancelPaste();
+        const window = global.display.focus_window;
+        if (!window)
+            return;
+        if (!entries.length) {
+            Main.notify(_("Clipboard Indicator"), _("Clipboard history is empty"));
+            return;
+        }
+
+        this._targetWindow = window;
+        this._terminal = Main.inputMethod.contentPurpose === Clutter.InputContentPurpose.TERMINAL;
+        const {x, y, width, height} = this._getAnchorRect(window);
+        this._anchor.set_position(x, y);
+        this._anchor.set_size(width, height);
+
+        const {section} = this._historySection;
+        section.removeAll();
+        for (const entry of entries) {
+            const row = createHistoryRow(entry);
+            row.connect("activate", () => this._paste(entry));
+            row.connect("key-focus-in", () => this._scrollTo(row));
+            section.addMenuItem(row);
+        }
+        this._menu.open(BoxPointer.PopupAnimation.NONE);
+        this._historySection.adjustment.value = 0;
+        section.firstMenuItem.grab_key_focus();
+    }
+
+    _getAnchorRect(window) {
+        const frame = window.get_frame_rect();
+        const inside = (x, y) => x >= frame.x && y >= frame.y &&
+            x < frame.x + frame.width && y < frame.y + frame.height;
+
+        if (Main.inputMethod.currentFocus && this._caret && inside(this._caret.x, this._caret.y))
+            return this._caret;
+
+        const [x, y] = global.get_pointer();
+        if (inside(x, y))
+            return {x, y, width: 1, height: 1};
+
+        return {x: frame.x + frame.width / 2, y: frame.y + frame.height / 2, width: 1, height: 1};
+    }
+
+    _onKeyEvent(event) {
+        if (event.type() !== Clutter.EventType.KEY_PRESS)
+            return Clutter.EVENT_PROPAGATE;
+
+        const key = event.get_key_symbol();
+        const rows = this._historySection.section._getMenuItems();
+        const index = rows.indexOf(global.stage.get_key_focus());
+        if (key === Clutter.KEY_Down || key === Clutter.KEY_Up) {
+            const step = key === Clutter.KEY_Down ? 1 : -1;
+            const next = index < 0 ? 0 : (index + step + rows.length) % rows.length;
+            rows[next]?.grab_key_focus();
+            return Clutter.EVENT_STOP;
+        }
+        if (key === Clutter.KEY_Return || key === Clutter.KEY_KP_Enter) {
+            rows[index]?.activate(event);
+            return Clutter.EVENT_STOP;
+        }
+        return Clutter.EVENT_PROPAGATE;
+    }
+
+    _scrollTo(row) {
+        if (!row.has_allocation())
+            return;
+
+        const {adjustment} = this._historySection;
+        const {y1, y2} = row.get_allocation_box();
+        if (y1 < adjustment.value)
+            adjustment.value = y1;
+        else if (y2 > adjustment.value + adjustment.page_size)
+            adjustment.value = y2 - adjustment.page_size;
+    }
+
+    _paste(entry) {
+        const target = this._targetWindow;
+        this._menu.close(BoxPointer.PopupAnimation.NONE);
+        if (!this._restoreEntry(entry))
+            return;
+
+        const deadline = GLib.get_monotonic_time() + 500_000;
+        this._pasteSource = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 30, () => {
+            const sameTarget = global.display.focus_window === target && Main.actionMode === Shell.ActionMode.NORMAL;
+            const [, , modifiers] = global.get_pointer();
+            const holdingModifier = (modifiers & pasteModifiers) !== 0;
+            if (sameTarget && holdingModifier && GLib.get_monotonic_time() < deadline)
+                return GLib.SOURCE_CONTINUE;
+
+            this._pasteSource = 0;
+            if (sameTarget && !holdingModifier)
+                this._sendPaste();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _sendPaste() {
+        const backend = global.stage.context?.get_backend() ?? Clutter.get_default_backend();
+        this._keyboard ??= backend.get_default_seat().create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
+        const time = GLib.get_monotonic_time();
+        const {PRESSED, RELEASED} = Clutter.KeyState;
+        const control = Clutter.KEY_Control_L;
+        const shift = Clutter.KEY_Shift_L;
+        this._keyboard.notify_keyval(time, control, PRESSED);
+        if (this._terminal)
+            this._keyboard.notify_keyval(time, shift, PRESSED);
+        this._keyboard.notify_keyval(time, Clutter.KEY_v, PRESSED);
+        this._keyboard.notify_keyval(time, Clutter.KEY_v, RELEASED);
+        if (this._terminal)
+            this._keyboard.notify_keyval(time, shift, RELEASED);
+        this._keyboard.notify_keyval(time, control, RELEASED);
+    }
+
+    _cancelPaste() {
+        if (this._pasteSource) {
+            GLib.source_remove(this._pasteSource);
+            this._pasteSource = 0;
+        }
+    }
+
+    destroy() {
+        this._cancelPaste();
+        this._menu.destroy();
+        this._anchor.destroy();
+        this._keyboard?.run_dispose();
+    }
+}
 
 const PanelIndicator = GObject.registerClass(
     class PanelIndicator extends PanelMenu.Button {
-        _init(uuid) {
+        _init(uuid, openPreferences) {
             super._init(0, _("Clipboard Indicator"));
 
             this._history = new HistoryStore(uuid);
@@ -277,6 +463,7 @@ const PanelIndicator = GObject.registerClass(
 
             this._buildIcon();
             this._buildMenu();
+            this.menu.addAction(_("Settings"), openPreferences);
 
             this._clipboard = new ClipboardManager();
             this._clipboardChangedId = this._clipboard.connect("changed", () => {
@@ -294,13 +481,21 @@ const PanelIndicator = GObject.registerClass(
                     this._setCurrentMenuItem(this._findMenuItem(entry));
                 }
             });
+            this._pasteHistory = new PasteHistory(entry => this._restoreEntry(entry));
         }
 
         destroy() {
+            this._pasteHistory.destroy();
             this._clipboard.disconnect(this._clipboardChangedId);
             this._clipboard.destroy();
 
             super.destroy();
+        }
+
+        openPasteHistory() {
+            this.menu.close();
+            const rows = this._historyMenuSection.section._getMenuItems();
+            this._pasteHistory.open(rows.map(row => row.entry));
         }
 
         _buildIcon() {
@@ -333,12 +528,8 @@ const PanelIndicator = GObject.registerClass(
             this.menu.addMenuItem(this._clearMenuItem);
 
             this.menu.connect("open-state-changed", (...[, open]) => {
-                if (open) {
-                    const {scrollView} = this._historyMenuSection;
-                    const adjustment = scrollView.get_vadjustment?.() ??
-                        scrollView.vscroll.adjustment;
-                    adjustment.value = 0;
-                }
+                if (open)
+                    this._historyMenuSection.adjustment.value = 0;
             });
         }
 
@@ -348,29 +539,11 @@ const PanelIndicator = GObject.registerClass(
         }
 
         _createMenuItem(entry) {
-            const menuItem = new PopupMenu.PopupMenuItem(entry.text ?? _("Image"));
+            const menuItem = createHistoryRow(entry);
             menuItem.entry = entry;
-            if (entry.mimeType) {
-                const thumbnail = new St.Icon({
-                    gicon: entry.file ? Gio.FileIcon.new(entry.file) : Gio.BytesIcon.new(entry.bytes),
-                    icon_size: thumbnailSize,
-                    x_align: Clutter.ActorAlign.START,
-                });
-                menuItem.accessible_name = _("Image");
-                menuItem.insert_child_below(thumbnail, menuItem.label);
-                menuItem.label.hide();
-            } else {
-                menuItem.label.clutter_text.ellipsize = Pango.EllipsizeMode.END;
-            }
-
             menuItem.connect("activate", () => {
                 this.menu.close();
-                try {
-                    this._clipboard.setEntry(entry);
-                } catch (error) {
-                    logError(error, "Could not restore clipboard item");
-                    Main.notifyError(_("Clipboard Indicator"), _("Could not restore the clipboard item"));
-                }
+                this._restoreEntry(entry);
             });
             menuItem.connect("destroy", () => {
                 if (this._currentMenuItem === menuItem) {
@@ -407,6 +580,17 @@ const PanelIndicator = GObject.registerClass(
             menuItem.add_child(boxLayout);
 
             return menuItem;
+        }
+
+        _restoreEntry(entry) {
+            try {
+                this._clipboard.setEntry(entry);
+                return true;
+            } catch (error) {
+                logError(error, "Could not restore clipboard item");
+                Main.notifyError(_("Clipboard Indicator"), _("Could not restore the clipboard item"));
+                return false;
+            }
         }
 
         _destroyMenuItem(menuItem) {
@@ -467,12 +651,17 @@ const PanelIndicator = GObject.registerClass(
 
 export default class ClipboardIndicatorExtension extends Extension {
     enable() {
-        this._indicator = new PanelIndicator(this.uuid);
+        this._settings = this.getSettings();
+        this._indicator = new PanelIndicator(this.uuid, () => this.openPreferences());
         Main.panel.addToStatusArea(this.uuid, this._indicator);
+        Main.wm.addKeybinding(shortcutKey, this._settings, Meta.KeyBindingFlags.IGNORE_AUTOREPEAT,
+            Shell.ActionMode.NORMAL, () => this._indicator.openPasteHistory());
     }
 
     disable() {
+        Main.wm.removeKeybinding(shortcutKey);
         this._indicator?.destroy();
         this._indicator = null;
+        this._settings = null;
     }
 }

@@ -9,5 +9,6 @@
     "50"
   ],
   "version": 5,
+  "settings-schema": "org.gnome.shell.extensions.dieg0js-clipboard-indicator",
   "gettext-domain": "clipboard-indicator@Dieg0Js.github.io"
 }
