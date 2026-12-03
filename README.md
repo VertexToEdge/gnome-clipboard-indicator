@@ -6,7 +6,7 @@ A minimalist Clipboard management extension for the Gnome Shell.
 
 It allows you to:
 
-- VIEW the last 15 copied text and image items, with thumbnails for images
+- VIEW the last 15 copied text and image items, with image thumbnails and each new item's copy time and active window title
 - SELECT an item to restore it to the clipboard, then paste it in the target app
 - PRESS Super+V in an app to open paste history near the text cursor. Use the arrow keys and Enter to paste, or Escape to close the menu.
 - DELETE items from history (X button)

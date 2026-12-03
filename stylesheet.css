@@ -13,9 +13,26 @@
 }
 
 .clipboard-paste-history .popuphistorymenusection {
-    min-width: 260px;
-    max-width: 420px;
-    max-height: 320px;
+    min-width: 360px;
+    max-width: 460px;
+    max-height: 360px;
+}
+
+.popup-menu-item.clipboard-history-row {
+    spacing: 10px;
+    padding: 8px 12px;
+}
+
+.clipboard-history-details {
+    spacing: 3px;
+}
+
+.clipboard-history-content {
+    font-weight: 500;
+}
+
+.clipboard-history-copy-info {
+    font-size: 0.85em;
 }
 /*
 .placeholderpanel {

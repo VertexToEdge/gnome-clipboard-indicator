@@ -38,11 +38,12 @@ const pasteModifiers = Clutter.ModifierType.SHIFT_MASK | Clutter.ModifierType.CO
     Clutter.ModifierType.SUPER_MASK | Clutter.ModifierType.HYPER_MASK | Clutter.ModifierType.META_MASK;
 
 const sensitiveMimeTypes = ["x-kde-passwordManagerHint"];
+const copyTimeFormat = new Intl.DateTimeFormat(undefined, {dateStyle: "medium", timeStyle: "short"});
 
 const ClipboardManager = GObject.registerClass(
     {
         Signals: {
-            changed: {},
+            changed: {param_types: [GObject.TYPE_BOOLEAN]},
         },
     },
     class ClipboardManager extends GObject.Object {
@@ -54,10 +55,15 @@ const ClipboardManager = GObject.registerClass(
             this._selection = global.display.get_selection();
             this._selectionOwnerChangedId = this._selection.connect(
                 "owner-changed",
-                (_, type) => {
-                    if (type === selectionType) {
-                        this.emit("changed");
-                    }
+                (_, type, owner) => {
+                    if (type !== selectionType)
+                        return;
+
+                    // Mutter keeps the existing contents in memory when the original owner exits.
+                    const recovered = this._ownerLost && !!owner && owner instanceof Meta.SelectionSourceMemory;
+                    this._ownerLost = !owner;
+                    if (!this._settingEntry)
+                        this.emit("changed", !!owner && !recovered);
                 }
             );
         }
@@ -128,11 +134,17 @@ const ClipboardManager = GObject.registerClass(
         }
 
         setEntry(entry) {
-            if (entry.mimeType) {
-                const bytes = entry.bytes ?? entry.file.load_bytes(null)[0];
-                this._clipboard.set_content(clipboardType, entry.mimeType, bytes);
-            } else {
-                this._clipboard.set_text(clipboardType, entry.text);
+            this.cancelRead();
+            this._settingEntry = true;
+            try {
+                if (entry.mimeType) {
+                    const bytes = entry.bytes ?? entry.file.load_bytes(null)[0];
+                    this._clipboard.set_content(clipboardType, entry.mimeType, bytes);
+                } else {
+                    this._clipboard.set_text(clipboardType, entry.text);
+                }
+            } finally {
+                this._settingEntry = false;
             }
         }
 
@@ -167,12 +179,16 @@ class HistoryStore {
 
             const history = [];
             for (const entry of JSON.parse(data.slice(historyHeader.length)).slice(0, historySize)) {
+                const copyInfo = {
+                    copiedAt: Number.isSafeInteger(entry?.copiedAt) ? entry.copiedAt : undefined,
+                    windowTitle: typeof entry?.windowTitle === "string" ? entry.windowTitle : undefined,
+                };
                 if (typeof entry?.text === "string" && entry.text) {
-                    history.push({text: entry.text});
+                    history.push({text: entry.text, ...copyInfo});
                 } else if (imageMimeTypes.includes(entry?.mimeType) && imageIdPattern.test(entry.id)) {
                     const file = this._imageDirectory.get_child(entry.id);
                     if (file.query_exists(null)) {
-                        history.push({id: entry.id, mimeType: entry.mimeType, file});
+                        history.push({id: entry.id, mimeType: entry.mimeType, file, ...copyInfo});
                     }
                 }
             }
@@ -191,7 +207,8 @@ class HistoryStore {
             if (!file.query_exists(null)) {
                 this._write(file, entry.bytes.get_data());
             }
-            return {id: entry.id, mimeType: entry.mimeType, file};
+            const {id, mimeType, copiedAt, windowTitle} = entry;
+            return {id, mimeType, file, copiedAt, windowTitle};
         } catch (error) {
             logError(error, "Could not save clipboard image");
             return entry;
@@ -203,11 +220,12 @@ class HistoryStore {
             const history = [];
             const imageIds = new Set();
             for (const entry of entries) {
-                if (entry.text) {
-                    history.push({text: entry.text});
-                } else if (entry.file) {
-                    history.push({id: entry.id, mimeType: entry.mimeType});
-                    imageIds.add(entry.id);
+                const {text, id, mimeType, file, copiedAt, windowTitle} = entry;
+                if (text) {
+                    history.push({text, copiedAt, windowTitle});
+                } else if (file) {
+                    history.push({id, mimeType, copiedAt, windowTitle});
+                    imageIds.add(id);
                 }
             }
 
@@ -277,20 +295,58 @@ const HistoryMenuSection = class extends PopupMenu.PopupMenuSection {
 };
 
 function createHistoryRow(entry) {
-    const row = new PopupMenu.PopupMenuItem(entry.text ?? _("Image"));
+    const row = new PopupMenu.PopupMenuItem(entry.text?.replace(/\s+/g, " ") ?? _("Image"), {
+        style_class: "clipboard-history-row",
+    });
+    row.entry = entry;
+    row.label.add_style_class_name("clipboard-history-content");
+    row.label.y_expand = false;
+    row.label.clutter_text.single_line_mode = true;
+    row.label.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+
+    row.remove_child(row.label);
     if (entry.mimeType) {
-        const thumbnail = new St.Icon({
+        row.add_child(new St.Icon({
             gicon: entry.file ? Gio.FileIcon.new(entry.file) : Gio.BytesIcon.new(entry.bytes),
             icon_size: thumbnailSize,
-            x_align: Clutter.ActorAlign.START,
-        });
-        row.accessible_name = _("Image");
-        row.insert_child_below(thumbnail, row.label);
-        row.label.hide();
-    } else {
-        row.label.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+            y_align: Clutter.ActorAlign.CENTER,
+        }));
     }
+
+    const vertical = St.BoxLayout.prototype.set_orientation
+        ? {orientation: Clutter.Orientation.VERTICAL} : {vertical: true};
+    const details = new St.BoxLayout({
+        ...vertical,
+        style_class: "clipboard-history-details",
+        x_expand: true,
+        y_align: Clutter.ActorAlign.CENTER,
+    });
+    row.copyInfoLabel = new St.Label({style_class: "clipboard-history-copy-info", opacity: 190});
+    row.copyInfoLabel.clutter_text.single_line_mode = true;
+    row.copyInfoLabel.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+    details.add_child(row.label);
+    details.add_child(row.copyInfoLabel);
+    row.add_child(details);
+    updateCopyInfoLabel(row);
     return row;
+}
+
+function updateCopyInfoLabel(row) {
+    const {copiedAt, windowTitle} = row.entry;
+    const time = new Date(copiedAt);
+    const date = Number.isNaN(time.getTime()) ? "" : copyTimeFormat.format(time);
+    row.copyInfoLabel.text = [date, windowTitle].filter(Boolean).join(" · ");
+    row.copyInfoLabel.visible = !!row.copyInfoLabel.text;
+}
+
+function getCopyInfo() {
+    const window = global.display.focus_window;
+    const title = window?.get_title() ||
+        (window && Shell.WindowTracker.get_default().get_window_app(window)?.get_name());
+    return {
+        copiedAt: Date.now(),
+        windowTitle: title?.replace(/\s+/g, " ").trim() || undefined,
+    };
 }
 
 class PasteHistory {
@@ -466,9 +522,17 @@ const PanelIndicator = GObject.registerClass(
             this.menu.addAction(_("Settings"), openPreferences);
 
             this._clipboard = new ClipboardManager();
-            this._clipboardChangedId = this._clipboard.connect("changed", () => {
+            this._clipboardChangedId = this._clipboard.connect("changed", (_, copied) => {
+                const copyInfo = copied ? getCopyInfo() : null;
                 this._setCurrentMenuItem(null);
-                this._clipboard.getEntry(entry => this._onClipboardChanged(entry));
+                this._clipboard.getEntry(entry => {
+                    if (!entry)
+                        return;
+                    if (copyInfo)
+                        this._onClipboardChanged(entry, copyInfo);
+                    else
+                        this._setCurrentMenuItem(this._findMenuItem(entry));
+                });
             });
 
             const section = this._historyMenuSection.section;
@@ -540,7 +604,6 @@ const PanelIndicator = GObject.registerClass(
 
         _createMenuItem(entry) {
             const menuItem = createHistoryRow(entry);
-            menuItem.entry = entry;
             menuItem.connect("activate", () => {
                 this.menu.close();
                 this._restoreEntry(entry);
@@ -574,7 +637,7 @@ const PanelIndicator = GObject.registerClass(
             const boxLayout = new St.BoxLayout({
                 style_class: "toolbuttonnpanel",
                 x_align: Clutter.ActorAlign.END,
-                x_expand: true,
+                y_align: Clutter.ActorAlign.CENTER,
             });
             boxLayout.add_child(deleteButton);
             menuItem.add_child(boxLayout);
@@ -585,12 +648,13 @@ const PanelIndicator = GObject.registerClass(
         _restoreEntry(entry) {
             try {
                 this._clipboard.setEntry(entry);
-                return true;
             } catch (error) {
                 logError(error, "Could not restore clipboard item");
                 Main.notifyError(_("Clipboard Indicator"), _("Could not restore the clipboard item"));
                 return false;
             }
+            this._onClipboardChanged(entry);
+            return true;
         }
 
         _destroyMenuItem(menuItem) {
@@ -619,22 +683,23 @@ const PanelIndicator = GObject.registerClass(
                 entry.mimeType ? entry.id === item.entry.id : entry.text === item.entry.text);
         }
 
-        _onClipboardChanged(entry) {
-            if (!entry) {
-                return;
-            }
-
+        _onClipboardChanged(entry, copyInfo) {
             const section = this._historyMenuSection.section;
             let item = this._findMenuItem(entry);
-            if (item && item === section.firstMenuItem) {
+            if (item && item === section.firstMenuItem && !copyInfo) {
                 this._setCurrentMenuItem(item);
                 return;
             }
             if (item) {
+                if (copyInfo) {
+                    Object.assign(item.entry, copyInfo);
+                    updateCopyInfoLabel(item);
+                }
                 section.moveMenuItem(item, 0);
             } else {
                 const oldItems = section._getMenuItems().slice(historySize - 1);
-                const storedEntry = entry.mimeType ? this._history.saveImage(entry) : entry;
+                const newEntry = {...entry, ...copyInfo};
+                const storedEntry = newEntry.mimeType ? this._history.saveImage(newEntry) : newEntry;
                 item = this._createMenuItem(storedEntry);
                 section.addMenuItem(item, 0);
                 for (const oldItem of oldItems) {
