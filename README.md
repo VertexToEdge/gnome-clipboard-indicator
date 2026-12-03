@@ -6,12 +6,12 @@ A minimalist Clipboard management extension for the Gnome Shell.
 
 It allows you to:
 
-- VIEW copied items history (default last 15)
-- SELECT items and set as current clipboard content (Click on item)
+- VIEW the last 15 copied text and image items, with thumbnails for images
+- SELECT an item to restore it to the clipboard, then paste it in the target app
 - DELETE items from history (X button)
 - CLEAR items history (Clear button)
 
-Clipboard history is stored in .cache folder.
+Clipboard history is stored in the user cache directory. The extension records PNG, JPEG, WebP, GIF, BMP, and TIFF clipboard images up to 32 MiB per item.
 
 When items history is greater than 15 it auto pop items also from cache. 
 
