@@ -14,7 +14,6 @@ import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Meta from 'gi://Meta';
 import Pango from 'gi://Pango';
-import Shell from 'gi://Shell';
 import St from 'gi://St';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
@@ -28,22 +27,7 @@ const _splitter = "#+#-#+#";
 
 const _historySize = 15;
 
-const cache_file_path = GLib.get_user_cache_dir() + "/" + Extension.uuid + "/database";
-
 const sensitiveMimeTypes = ["x-kde-passwordManagerHint"];
-
-class Translate{
-    translate(string){
-        /* 
-        This function is supposed to use gettext to translate. 
-        Unfortunatly, my only goal right now is to get this ported to gnome 45.
-        I assumed that "class Translate extends Extension" and then return _(string); would work, but i got an error.
-        */
-        return string;
-    }
-}
-
-const translater = new Translate();
 
 const ClipboardManager = GObject.registerClass(
     {
@@ -55,10 +39,9 @@ const ClipboardManager = GObject.registerClass(
         _init() {
             super._init();
 
-            this._createEmptyCacheFile();
-
             this._clipboard = St.Clipboard.get_default();
-            this._selection = Shell.Global.get().get_display().get_selection();
+            this._readSerial = 0;
+            this._selection = global.display.get_selection();
             this._selectionOwnerChangedId = this._selection.connect(
                 "owner-changed",
                 (...[, selectionType]) => {
@@ -70,31 +53,15 @@ const ClipboardManager = GObject.registerClass(
         }
 
         destroy() {
+            this._readSerial++;
             this._selection.disconnect(this._selectionOwnerChangedId);
         }
 
-        _createEmptyCacheFile() {
-            //create extension dir in .cache if not exist
-            let _cache_file_parent_path = cache_file_path
-                .split("/")
-                .slice(0, -1)
-                .join("/");
-            let dir = Gio.File.new_for_path(_cache_file_parent_path);
-            if (!dir.query_exists(null)) {
-                dir.make_directory_with_parents(null);
-            }
-
-            //create database file in extension dir
-            let file = Gio.File.new_for_path(cache_file_path);
-            if (!file.query_exists(null)) {
-                file.create(Gio.FileCreateFlags.NONE, null);
-            }
-        }
-
         getText(callback) {
+            const readSerial = ++this._readSerial;
             const mimeTypes = this._clipboard.get_mimetypes(
                 St.ClipboardType.CLIPBOARD
-            );
+            ) ?? [];
             const hasSensitiveMimeTypes = sensitiveMimeTypes.some(
                 (sensitiveMimeType) => 
                      mimeTypes.includes(sensitiveMimeType)
@@ -103,7 +70,9 @@ const ClipboardManager = GObject.registerClass(
                 callback(null);
             } else {
                 this._clipboard.get_text(St.ClipboardType.CLIPBOARD, (...[, text]) => {
-                    callback(text);
+                    if (readSerial === this._readSerial) {
+                        callback(text);
+                    }
                 });
             }
         }
@@ -113,6 +82,7 @@ const ClipboardManager = GObject.registerClass(
         }
 
         clear() {
+            this._readSerial++;
             this._clipboard.set_content(
                 St.ClipboardType.CLIPBOARD,
                 "",
@@ -121,39 +91,6 @@ const ClipboardManager = GObject.registerClass(
         }
     }
 );
-
-const PlaceholderMenuItem = class extends PopupMenu.PopupMenuSection {
-    constructor() {
-        super();
-
-        this.actor.add_style_class_name("popup-menu-item");
-
-        this._icon = new St.Icon({
-            x_align: Clutter.ActorAlign.CENTER,
-        });
-
-        this._label = new St.Label({
-            x_align: Clutter.ActorAlign.CENTER,
-        });
-
-        const boxLayout = new St.BoxLayout({
-            style_class: "placeholderpanel",
-            vertical: true,
-            x_expand: true,
-        });
-        boxLayout.add(this._icon);
-        boxLayout.add(this._label);
-        this.actor.add(boxLayout);
-    }
-
-    setIcon(icon) {
-        this._icon.gicon = icon;
-    }
-
-    setText(text) {
-        this._label.text = text;
-    }
-};
 
 const HistoryMenuSection = class extends PopupMenu.PopupMenuSection {
     constructor() {
@@ -164,21 +101,35 @@ const HistoryMenuSection = class extends PopupMenu.PopupMenuSection {
             overlay_scrollbars: true,
             style_class: "popuphistorymenusection",
         });
-        this.scrollView.add_actor(this.section.actor);
+        if (this.scrollView.set_child) {
+            this.scrollView.set_child(this.section.actor);
+        } else {
+            // GNOME Shell 45 exposes the scrollable child via Clutter.Container.
+            this.scrollView.add_actor(this.section.actor);
+        }
         const menuSection = new PopupMenu.PopupMenuSection();
-        menuSection.actor.add_actor(this.scrollView);
+        menuSection.actor.add_child(this.scrollView);
         this.addMenuItem(menuSection);
     }
 
     destroy() {
-        this.section.box.disconnect(this._sectionActorRemovedId);
+        this.section.destroy();
+        super.destroy();
     }
 };
 
 const PanelIndicator = GObject.registerClass(
     class PanelIndicator extends PanelMenu.Button {
-        _init() {
-            super._init(0);
+        _init(uuid) {
+            super._init(0, _("Clipboard Indicator"));
+
+            const cacheDir = Gio.File.new_for_path(GLib.get_user_cache_dir());
+            this._cacheFile = cacheDir.resolve_relative_path(`${uuid}/database`);
+            // The GNOME 45 port used Extension.uuid before an instance existed.
+            const legacyCache = cacheDir.resolve_relative_path("undefined/database");
+            if (!this._cacheFile.query_exists(null) && legacyCache.query_exists(null)) {
+                this._cacheFile = legacyCache;
+            }
 
             this.menu.actor.add_style_class_name("panelmenu-button");
 
@@ -192,19 +143,16 @@ const PanelIndicator = GObject.registerClass(
                 });
             });
 
-            this._loadState();
-
-            this._readCacheAndPopulate();
+            this._loadHistory();
+            this._updateUi();
+            this._clipboard.getText((text) => {
+                const currentText = text?.trim();
+                const menuItems = this._historyMenuSection.section._getMenuItems();
+                this._setCurrentMenuItem(menuItems.find(item => item.text === currentText));
+            });
         }
 
         destroy() {
-            this._saveState();
-
-            this._historyMenuSection.section.box.disconnect(
-                this._historySectionActorRemovedId
-            );
-            this._historyMenuSection.destroy();
-
             this._clipboard.disconnect(this._clipboardChangedId);
             this._clipboard.destroy();
 
@@ -221,20 +169,11 @@ const PanelIndicator = GObject.registerClass(
 
         _buildMenu() {
             this._historyMenuSection = new HistoryMenuSection();
-            this._historyMenuSection.section.box.connect(
-                "actor-added",
-                this._updateUi.bind(this)
-            );
-            this._historySectionActorRemovedId =
-                this._historyMenuSection.section.box.connect(
-                    "actor-removed",
-                    this._updateUi.bind(this)
-                );
             this.menu.addMenuItem(this._historyMenuSection);
 
             this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
-            this._clearMenuItem = new PopupMenu.PopupMenuItem(translater.translate("Clear"));
+            this._clearMenuItem = new PopupMenu.PopupMenuItem(_("Clear"));
             this._clearMenuItem.connect("activate", () => {
                 this.menu.close();
                 if (this._currentMenuItem) {
@@ -242,94 +181,57 @@ const PanelIndicator = GObject.registerClass(
                 }
                 this._historyMenuSection.section.removeAll();
 
-                //empty cache file
-                this._removeFromCache(null);
+                this._updateUi();
+                this._saveHistory();
             });
             this.menu.addMenuItem(this._clearMenuItem);
 
             this.menu.connect("open-state-changed", (...[, open]) => {
                 if (open) {
-                    this._historyMenuSection.scrollView.vscroll.adjustment.value = 0;
-                    // this._historyMenuSection.entry.text = '';
-                    // Promise.resolve().then(() => {
-                    //     global.stage.set_key_focus(this._historyMenuSection.entry);
-                    // });
+                    const {scrollView} = this._historyMenuSection;
+                    const adjustment = scrollView.get_vadjustment?.() ??
+                        scrollView.vscroll.adjustment;
+                    adjustment.value = 0;
                 }
             });
         }
 
-        async _readCacheFileAsString() {
-            let file = Gio.File.new_for_path(cache_file_path);
-            let [, contents] = await file.load_contents_async(null);
-            return contents.toString();
-        }
-
-        _readCacheAndPopulate() {
-            let file = Gio.File.new_for_path(cache_file_path);
-            file.load_contents_async(null, (file, res) => {
-                let [, contents] = file.load_contents_finish(res);
-                let raw_data = imports.byteArray.toString(contents);
-
-                let dataList = raw_data.split(_splitter);
-
-                for (let index = 0; index < dataList.length - 1; index++) {
-                    let menuItem = this._createMenuItem(dataList[index]);
-                    this._historyMenuSection.section.addMenuItem(menuItem, 0);
+        _loadHistory() {
+            try {
+                const [, contents] = this._cacheFile.load_contents(null);
+                const entries = new TextDecoder().decode(contents, {ignoreBOM: true}).split(_splitter);
+                // The existing format stores entries oldest first, each followed by the delimiter.
+                const history = entries.slice(0, -1).filter(Boolean).slice(-_historySize);
+                for (const text of history) {
+                    this._historyMenuSection.section.addMenuItem(this._createMenuItem(text), 0);
                 }
-            });
+            } catch (error) {
+                if (!error.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND)) {
+                    logError(error, "Could not load clipboard history");
+                }
+            }
         }
 
-        _storeInCache(text, moveToEnd) {
+        _saveHistory() {
+            try {
+                const parent = this._cacheFile.get_parent();
+                if (!parent.query_exists(null)) {
+                    parent.make_directory_with_parents(null);
+                }
 
-            let file = Gio.File.new_for_path(cache_file_path);
-            file.load_contents_async(null, (file, res) => {
-                let [, contents] = file.load_contents_finish(res);
-                let oldContents = imports.byteArray.toString(contents);
-
-                let updatedContents = '';
-
-                if (moveToEnd == true) {
-                    //if moveToEnd is true remove text from cache file
-                    //happen when selecting an item from extension panel
-                     oldContents = oldContents.replace(text + _splitter, "");
-                } 
-                    //append to end of file
-                    updatedContents = oldContents.concat(text, _splitter);
-
-                let outputStream = file.replace(
-                    null,
-                    false,
-                    Gio.FileCreateFlags.NONE,
-                    null
+                const history = this._historyMenuSection.section._getMenuItems()
+                    .reverse()
+                    .map(item => item.text + _splitter)
+                    .join("");
+                GLib.file_set_contents_full(
+                    this._cacheFile.get_path(),
+                    new TextEncoder().encode(history),
+                    GLib.FileSetContentsFlags.CONSISTENT,
+                    0o600
                 );
-                outputStream.write_all(updatedContents, null);
-                outputStream.close(null);
-            });
-
-        }
-
-        _removeFromCache(text) {
-            let file = Gio.File.new_for_path(cache_file_path);
-            file.load_contents_async(null, (file, res) => {
-                let [, contents] = file.load_contents_finish(res);
-                let oldContents = imports.byteArray.toString(contents);
-
-                let updatedContents = '';
-
-                if (text != null) {
-                    //if passed text is null delete everything from cache
-                    updatedContents = oldContents.replace(text + _splitter, "");
-                }
-
-                let outputStream = file.replace(
-                    null,
-                    false,
-                    Gio.FileCreateFlags.NONE,
-                    null
-                );
-                outputStream.write_all(updatedContents, null);
-                outputStream.close(null);
-            });
+            } catch (error) {
+                logError(error, "Could not save clipboard history");
+            }
         }
 
         _createMenuItem(text) {
@@ -339,7 +241,6 @@ const PanelIndicator = GObject.registerClass(
             menuItem.connect("activate", () => {
                 this.menu.close();
                 this._clipboard.setText(menuItem.text);
-                this._storeInCache(menuItem.text, true)
             });
             menuItem.connect("destroy", () => {
                 if (this._currentMenuItem === menuItem) {
@@ -361,9 +262,9 @@ const PanelIndicator = GObject.registerClass(
                     this.menu.close();
                 }
 
-                this._removeFromCache(menuItem.text);
-
                 this._destroyMenuItem(menuItem);
+                this._updateUi();
+                this._saveHistory();
             });
 
             const boxLayout = new St.BoxLayout({
@@ -371,8 +272,8 @@ const PanelIndicator = GObject.registerClass(
                 x_align: Clutter.ActorAlign.END,
                 x_expand: true,
             });
-            boxLayout.add(deleteButton);
-            menuItem.actor.add(boxLayout);
+            boxLayout.add_child(deleteButton);
+            menuItem.add_child(boxLayout);
 
             return menuItem;
         }
@@ -384,105 +285,64 @@ const PanelIndicator = GObject.registerClass(
             menuItem.destroy();
         }
 
-        _loadState() {
-            if (panelIndicator.state.history.length > 0) {
-                panelIndicator.state.history.forEach((text) => {
-                    const menuItem = this._createMenuItem(text);
-                    this._historyMenuSection.section.addMenuItem(menuItem);
-                });
-                panelIndicator.state.history.length = 0;
-                this._clipboard.getText((text) => {
-                    if (text && text.length > 0) {
-                        const menuItems = this._historyMenuSection.section._getMenuItems();
-                       this._currentMenuItem = menuItems.find((menuItem) => 
-                             menuItem.text === text
-                        );
-                        this._currentMenuItem?.setOrnament(PopupMenu.Ornament.DOT);
-                    }
-                });
+        _setCurrentMenuItem(menuItem) {
+            if (this._currentMenuItem === menuItem) {
+                return;
             }
 
-            this._updateUi();
-        }
-
-        _saveState() {
-            const menuItems = this._historyMenuSection.section._getMenuItems();
-            panelIndicator.state.history = menuItems.map((menuItem) => 
-                 menuItem.text
-            );
+            this._currentMenuItem?.setOrnament(PopupMenu.Ornament.NONE);
+            this._currentMenuItem = menuItem;
+            this._currentMenuItem?.setOrnament(PopupMenu.Ornament.DOT);
         }
 
         _updateUi() {
             this.visible = this._historyMenuSection.section.numMenuItems > 0;
         }
 
-        _onClipboardTextChanged(raw_text) {
-            //check if raw_text is not empty
-            if (raw_text) {
-                let matchedMenuItem;
-                //check if raw_text does not contain the splitter #+#-#+# string (prevent errors)
-                if (!raw_text.includes(_splitter)) {
-                    //remove spaces at beginning & end of string
-                    let text = raw_text.trim();
-                    //check if trimmed text is not empty (raw_text was only spaces...)
-                    if (text) {
-                        const menuItems = this._historyMenuSection.section._getMenuItems();
-                        matchedMenuItem = menuItems.find((menuItem) => 
-                             menuItem.text === text
-                        );
-                        if (matchedMenuItem) {
-                            this._historyMenuSection.section.moveMenuItem(matchedMenuItem, 0);
-                        } else {
-                            //create new menu item
-                            matchedMenuItem = this._createMenuItem(text);
-                            this._historyMenuSection.section.addMenuItem(matchedMenuItem, 0);
-                            this._storeInCache(text, false);
+        _onClipboardTextChanged(rawText) {
+            const text = rawText?.trim();
+            if (!text) {
+                this._setCurrentMenuItem(null);
+                return;
+            }
 
+            if (text.includes(_splitter)) {
+                Main.notifyError(
+                    _("Clipboard Indicator"),
+                    _("Can't save clipboard item, illegal chars found '%s'").format(_splitter)
+                );
+                this._setCurrentMenuItem(null);
+                return;
+            }
 
-                            //delete last element when reachiing max size
-                            //delete in for loop in case of starting with a file containings more items than max size
-                            if (menuItems.length >= _historySize-1) {                               
-                                for (let index = _historySize-1; index < menuItems.length; index++) {
-                                    this._removeFromCache(menuItems[index].text);
-                                    this._destroyMenuItem(menuItems[index]);
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    Main.notifyError(
-                        translater.translate("Clipboard Indicator"),
-                        translater.translate(
-                            "Can't save clipboard item, illegal chars found '" +
-                            _splitter +
-                            "'"
-                        )
-                    );
-                }
-                if (this._currentMenuItem !== matchedMenuItem) {
-                    this._currentMenuItem?.setOrnament(PopupMenu.Ornament.NONE);
-                    this._currentMenuItem = matchedMenuItem;
-                    this._currentMenuItem?.setOrnament(PopupMenu.Ornament.DOT);
+            const section = this._historyMenuSection.section;
+            const items = section._getMenuItems();
+            let item = items.find(menuItem => menuItem.text === text);
+            if (item) {
+                section.moveMenuItem(item, 0);
+            } else {
+                item = this._createMenuItem(text);
+                section.addMenuItem(item, 0);
+                for (const oldItem of items.slice(_historySize - 1)) {
+                    oldItem.destroy();
                 }
             }
+
+            this._setCurrentMenuItem(item);
+            this._updateUi();
+            this._saveHistory();
         }
     }
 );
 
-const panelIndicator = {
-    instance: null,
-    state: {
-        history: [],
-    },
-};
-
-export default class ThisCurrentExtension{
-    enable(){
-        panelIndicator.instance = new PanelIndicator();
-        Main.panel.addToStatusArea(`${Extension.name}`, panelIndicator.instance);
+export default class ClipboardIndicatorExtension extends Extension {
+    enable() {
+        this._indicator = new PanelIndicator(this.uuid);
+        Main.panel.addToStatusArea(this.uuid, this._indicator);
     }
-    disable(){
-        panelIndicator.instance.destroy();
-        panelIndicator.instance = null;
+
+    disable() {
+        this._indicator?.destroy();
+        this._indicator = null;
     }
 }
